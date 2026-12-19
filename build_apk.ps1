@@ -95,7 +95,7 @@ if ($LASTEXITCODE -ne 0) { throw "apksigner sign failed" }
 & "$Bt\apksigner.bat" verify --verbose --print-certs "$Build\signed.apk"
 if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
 
-$Out = Join-Path $Dist "图片查重-v$Version.apk"
+$Out = Join-Path $Dist "photo-dedup-v$Version.apk"
 Copy-Item -LiteralPath "$Build\signed.apk" -Destination $Out -Force
 $size = (Get-Item -LiteralPath $Out).Length
 Write-Host "APK built: $Out ($([Math]::Round($size / 1024.0, 1)) KB)"
