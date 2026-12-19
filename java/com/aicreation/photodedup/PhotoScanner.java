@@ -38,6 +38,7 @@ public final class PhotoScanner {
         Uri uri;
         String name;
         String bucket;
+        String relativePath;
         long size;
         int width;
         int height;
@@ -79,6 +80,7 @@ public final class PhotoScanner {
                 cached.uri = rec.uri;
                 cached.name = rec.name;
                 cached.bucket = rec.bucket;
+                cached.relativePath = rec.relativePath;
                 if (rec.width > 0 && rec.height > 0) {
                     cached.width = rec.width;
                     cached.height = rec.height;
@@ -112,7 +114,8 @@ public final class PhotoScanner {
                 MediaStore.Images.Media.WIDTH,
                 MediaStore.Images.Media.HEIGHT,
                 MediaStore.Images.Media.DATE_MODIFIED,
-                MediaStore.Images.Media.BUCKET_DISPLAY_NAME
+                MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+                MediaStore.Images.Media.RELATIVE_PATH
         };
         Cursor cursor = null;
         try {
@@ -125,7 +128,8 @@ public final class PhotoScanner {
                     MediaStore.Images.Media.SIZE,
                     MediaStore.Images.Media.WIDTH,
                     MediaStore.Images.Media.HEIGHT,
-                    MediaStore.Images.Media.DATE_MODIFIED
+                    MediaStore.Images.Media.DATE_MODIFIED,
+                    MediaStore.Images.Media.RELATIVE_PATH
             };
             cursor = resolver.query(collection, projection, null, null,
                     MediaStore.Images.Media.DATE_MODIFIED + " DESC");
@@ -142,6 +146,7 @@ public final class PhotoScanner {
             int idxHeight = cursor.getColumnIndex(MediaStore.Images.Media.HEIGHT);
             int idxModified = cursor.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED);
             int idxBucket = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME);
+            int idxRelativePath = cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH);
             while (cursor.moveToNext()) {
                 PhotoRecord rec = new PhotoRecord();
                 rec.id = cursor.getLong(idxId);
@@ -153,6 +158,7 @@ public final class PhotoScanner {
                 rec.height = idxHeight >= 0 && !cursor.isNull(idxHeight) ? cursor.getInt(idxHeight) : 0;
                 rec.modified = idxModified >= 0 && !cursor.isNull(idxModified) ? cursor.getLong(idxModified) : 0L;
                 rec.bucket = idxBucket >= 0 && !cursor.isNull(idxBucket) ? cursor.getString(idxBucket) : "";
+                rec.relativePath = idxRelativePath >= 0 && !cursor.isNull(idxRelativePath) ? cursor.getString(idxRelativePath) : "";
                 records.add(rec);
             }
         } finally {
@@ -187,6 +193,7 @@ public final class PhotoScanner {
             fp.uri = rec.uri;
             fp.name = rec.name;
             fp.bucket = rec.bucket;
+            fp.relativePath = rec.relativePath;
             fp.sizeBytes = rec.size;
             fp.dateModified = rec.modified;
             int w = rec.width > 0 ? rec.width : originalSize[0];

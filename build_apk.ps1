@@ -1,5 +1,6 @@
 param(
-    [string]$Version = "1.0",
+    [string]$Version = "1.1",
+    [int]$VersionCode = 2,
     [string]$JdkPath = $(if ($env:JAVA_HOME) { $env:JAVA_HOME } else { "" }),
     [string]$AndroidSdkPath = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { "" }),
     [string]$BuildToolsVersion = $(if ($env:ANDROID_BUILD_TOOLS) { $env:ANDROID_BUILD_TOOLS } else { "35.0.1" }),
@@ -62,7 +63,7 @@ Write-Host "[1/7] aapt2 compile resources"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
 
 Write-Host "[2/7] aapt2 link manifest/resources"
-& "$Bt\aapt2.exe" link -o "$Build\base.apk" -I "$AndroidJar" --manifest "$Work\AndroidManifest.xml" --java "$Gen" --min-sdk-version 29 --target-sdk-version 34 --version-code 1 --version-name "$Version" "$Build\res.zip"
+& "$Bt\aapt2.exe" link -o "$Build\base.apk" -I "$AndroidJar" --manifest "$Work\AndroidManifest.xml" --java "$Gen" --min-sdk-version 29 --target-sdk-version 34 --version-code $VersionCode --version-name "$Version" "$Build\res.zip"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[3/7] javac"

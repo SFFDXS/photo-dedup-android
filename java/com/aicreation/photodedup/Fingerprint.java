@@ -16,6 +16,7 @@ public class Fingerprint {
     public Uri uri;
     public String name;
     public String bucket;
+    public String relativePath;
     public long sizeBytes;
     public int width;
     public int height;

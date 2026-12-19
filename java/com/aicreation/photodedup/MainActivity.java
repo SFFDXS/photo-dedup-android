@@ -37,6 +37,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -53,6 +54,8 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final int REQ_PERMISSION = 1001;
     private static final int REQ_TRASH = 1002;
+    private static final int REQ_RESTORE = 1003;
+    private static final int REQ_DELETE_TRASH = 1004;
     private static final float DEFAULT_THRESHOLD = 0.88f;
 
     private static final int COLOR_BG = Color.parseColor("#F3F5F9");
@@ -71,6 +74,7 @@ public class MainActivity extends Activity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService scanExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService thumbExecutor = Executors.newFixedThreadPool(2);
+    private final ExecutorService trashExecutor = Executors.newSingleThreadExecutor();
     private final LruCache<Long, Bitmap> thumbCache = new LruCache<Long, Bitmap>(32 * 1024) {
         @Override
         protected int sizeOf(Long key, Bitmap value) {
@@ -83,6 +87,9 @@ public class MainActivity extends Activity {
     private List<Grouping.Group> currentGroups = new ArrayList<>();
     private final Set<Long> selectedIds = new HashSet<>();
     private List<Long> pendingTrashIds = new ArrayList<>();
+    private List<Uri> pendingRestoreUris = new ArrayList<>();
+    private List<Uri> pendingDeleteUris = new ArrayList<>();
+    private int trashCount = 0;
     private float threshold = DEFAULT_THRESHOLD;
     private int skippedCount = 0;
     private boolean scanning = false;
@@ -105,6 +112,7 @@ public class MainActivity extends Activity {
     private LinearLayout actionsRow;
     private TextView autoSelectButton;
     private TextView clearSelectButton;
+    private TextView recycleButton;
     private FrameLayout contentFrame;
     private ListView listView;
     private GroupAdapter adapter;
@@ -114,6 +122,11 @@ public class MainActivity extends Activity {
     private LinearLayout bottomBar;
     private TextView selectedCountText;
     private TextView trashButton;
+    private Dialog trashDialog;
+    private ScrollView trashScroll;
+    private LinearLayout trashListBox;
+    private TextView trashSummaryText;
+    private final List<Fingerprint> trashItems = new ArrayList<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -144,6 +157,9 @@ public class MainActivity extends Activity {
             waitingForSettings = false;
             startScan();
         }
+        if (hasPhotoPermission()) {
+            refreshTrashCount();
+        }
     }
 
     @Override
@@ -156,6 +172,10 @@ public class MainActivity extends Activity {
         mainHandler.removeCallbacksAndMessages(null);
         scanExecutor.shutdownNow();
         thumbExecutor.shutdownNow();
+        trashExecutor.shutdownNow();
+        if (trashDialog != null && trashDialog.isShowing()) {
+            trashDialog.dismiss();
+        }
         if (cache != null) {
             cache.close();
         }
@@ -333,9 +353,19 @@ public class MainActivity extends Activity {
             }
         });
         actionsRow.addView(autoSelectButton, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
-        ((LinearLayout.LayoutParams) autoSelectButton.getLayoutParams()).weight = 1;
-        actionsRow.addView(clearSelectButton, lpm(0, ViewGroup.LayoutParams.WRAP_CONTENT, 8, 0, 0, 0));
-        ((LinearLayout.LayoutParams) clearSelectButton.getLayoutParams()).weight = 1;
+        ((LinearLayout.LayoutParams) autoSelectButton.getLayoutParams()).weight = 1.25f;
+        actionsRow.addView(clearSelectButton, lpm(0, ViewGroup.LayoutParams.WRAP_CONTENT, 6, 0, 0, 0));
+        ((LinearLayout.LayoutParams) clearSelectButton.getLayoutParams()).weight = 0.85f;
+        recycleButton = makeButton("回收站", Color.parseColor("#E9F8EE"), COLOR_GREEN, 11, true);
+        recycleButton.setPadding(dp(6), dp(9), dp(6), dp(9));
+        recycleButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showTrashDialog();
+            }
+        });
+        actionsRow.addView(recycleButton, lpm(0, ViewGroup.LayoutParams.WRAP_CONTENT, 6, 0, 0, 0));
+        ((LinearLayout.LayoutParams) recycleButton.getLayoutParams()).weight = 1f;
         controlCard.addView(actionsRow, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0));
 
         root.addView(controlCard, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 12, 8, 12, 4));
@@ -399,7 +429,7 @@ public class MainActivity extends Activity {
         bottomLeft.setOrientation(LinearLayout.VERTICAL);
         selectedCountText = makeText("已选 0 张", 13, COLOR_TEXT, true);
         bottomLeft.addView(selectedCountText);
-        TextView hint = makeText("点图片勾选 · 长按看大图", 11, COLOR_MUTED, false);
+        TextView hint = makeText("点图片查看大图 · 点左上角勾选", 11, COLOR_MUTED, false);
         bottomLeft.addView(hint, lpm(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 2, 0, 0));
         bottomBar.addView(bottomLeft, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) bottomLeft.getLayoutParams()).weight = 1;
@@ -429,7 +459,7 @@ public class MainActivity extends Activity {
     private void showInitialState(boolean permissionDenied, String overrideDesc) {
         boolean granted = hasPhotoPermission();
         String desc = overrideDesc != null ? overrideDesc
-                : (granted ? "找出重复保存、压缩或模糊的照片\n先人工筛选，确认后再移入系统回收站"
+                : (granted ? "找出重复保存、压缩或模糊的照片\n先人工筛选，确认后再移入回收站（可在应用内恢复）"
                            : "需要允许访问照片，才能扫描手机中的图片\n所有分析都在本机完成，不会上传");
         String btn = granted ? "开始扫描手机照片" : "授权并开始扫描";
         showStateCard("扫描手机里的图片", desc, btn, new View.OnClickListener() {
@@ -897,7 +927,7 @@ public class MainActivity extends Activity {
         final int count = uris.size();
         new AlertDialog.Builder(this)
                 .setTitle("移入回收站确认")
-                .setMessage("确定把选中的 " + count + " 张图片移入系统回收站吗？\n\n只移到系统回收站，不会永久删除；之后可在相册的“最近删除/回收站”中恢复。")
+                .setMessage("确定把选中的 " + count + " 张图片移入回收站吗？\n\n图片会从相册移除；可在本应用的「回收站」入口查看、恢复或彻底删除（系统约 30 天后自动清理）。")
                 .setPositiveButton("移入回收站", (dialog, which) -> launchTrashRequest(uris, ids))
                 .setNegativeButton("取消", null)
                 .show();
@@ -946,14 +976,44 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_TRASH) {
+        if (requestCode == REQ_TRASH) {
+            if (resultCode == RESULT_OK) {
+                finishTrashSuccess();
+            } else {
+                pendingTrashIds.clear();
+                showToast("已取消");
+            }
             return;
         }
-        if (resultCode == RESULT_OK) {
-            finishTrashSuccess();
-        } else {
-            pendingTrashIds.clear();
-            showToast("已取消");
+        if (requestCode == REQ_RESTORE) {
+            final int n = pendingRestoreUris.size();
+            pendingRestoreUris.clear();
+            if (resultCode == RESULT_OK) {
+                showToast("已恢复 " + n + " 张图片");
+                if (trashDialog != null && trashDialog.isShowing()) {
+                    trashDialog.dismiss();
+                }
+                refreshTrashCount();
+                if (!scanning) {
+                    startScan();
+                }
+            } else {
+                showToast("已取消恢复");
+            }
+            return;
+        }
+        if (requestCode == REQ_DELETE_TRASH) {
+            final int n = pendingDeleteUris.size();
+            pendingDeleteUris.clear();
+            if (resultCode == RESULT_OK) {
+                showToast("已彻底删除 " + n + " 张");
+                refreshTrashCount();
+                if (trashDialog != null && trashDialog.isShowing()) {
+                    loadTrashDialogItems();
+                }
+            } else {
+                showToast("已取消");
+            }
         }
     }
 
@@ -974,7 +1034,8 @@ public class MainActivity extends Activity {
         selectedIds.removeAll(deletedSet);
         updatingAfterDelete = true;
         updateBottomBar();
-        showToast("已移入系统回收站 " + deleted.size() + " 张");
+        showToast("已移入回收站 " + deleted.size() + " 张，可在「回收站」恢复");
+        refreshTrashCount();
         final int gen = ++regroupGeneration;
         final float t = threshold;
         final List<Fingerprint> snapshot = new ArrayList<>(allPhotos);
@@ -989,6 +1050,312 @@ public class MainActivity extends Activity {
                 refreshUiAfterGroups();
             });
         });
+    }
+
+    // ============================== 回收站 ==============================
+
+    private void refreshTrashCount() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || trashExecutor.isShutdown()) {
+            updateRecycleButton(0);
+            return;
+        }
+        trashExecutor.execute(() -> {
+            final int count = TrashScanner.query(getApplicationContext()).size();
+            mainHandler.post(() -> {
+                if (!destroyed) {
+                    trashCount = count;
+                    updateRecycleButton(count);
+                }
+            });
+        });
+    }
+
+    private void updateRecycleButton(int count) {
+        if (recycleButton == null) {
+            return;
+        }
+        recycleButton.setText(count > 0 ? "回收站(" + count + ")" : "回收站");
+    }
+
+    private String albumOf(Fingerprint fp) {
+        if (fp.bucket != null && !fp.bucket.trim().isEmpty()) {
+            return fp.bucket.trim();
+        }
+        return "未知图集";
+    }
+
+    private String folderOf(Fingerprint fp) {
+        if (fp.relativePath != null && !fp.relativePath.trim().isEmpty()) {
+            String p = fp.relativePath.trim();
+            while (p.startsWith("/")) {
+                p = p.substring(1);
+            }
+            if (!p.isEmpty() && !p.endsWith("/")) {
+                p = p + "/";
+            }
+            if (!p.isEmpty()) {
+                return p;
+            }
+        }
+        if (fp.bucket != null && !fp.bucket.trim().isEmpty()) {
+            return fp.bucket.trim();
+        }
+        return "未知文件夹";
+    }
+
+    private String formatSize(long bytes) {
+        if (bytes <= 0) {
+            return "";
+        }
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        if (bytes < 1024 * 1024) {
+            return String.format(Locale.getDefault(), "%.0f KB", bytes / 1024.0);
+        }
+        return String.format(Locale.getDefault(), "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
+    private void showTrashDialog() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            showToast("Android 11 及以上才支持应用内回收站");
+            return;
+        }
+        if (!hasPhotoPermission()) {
+            requestPhotoPermission();
+            return;
+        }
+        if (trashDialog != null && trashDialog.isShowing()) {
+            return;
+        }
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        trashDialog = dialog;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(rounded(COLOR_CARD, 20, 1, COLOR_LINE));
+        box.setPadding(dp(16), dp(14), dp(16), dp(14));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = makeText("回收站", 18, COLOR_TEXT, true);
+        titleRow.addView(title, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) title.getLayoutParams()).weight = 1;
+        TextView closeTop = makeText("关闭", 12, COLOR_MUTED, true);
+        closeTop.setPadding(dp(10), dp(6), dp(2), dp(6));
+        closeTop.setOnClickListener(v -> dialog.dismiss());
+        titleRow.addView(closeTop, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(titleRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView desc = makeText("这里列出通过本应用移入系统回收站的图片，可直接恢复或彻底删除。手机相册的“最近删除”可能不显示第三方应用移入的照片。", 11, COLOR_MUTED, false);
+        desc.setLineSpacing(0, 1.2f);
+        box.addView(desc, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
+
+        trashSummaryText = makeText("正在读取…", 12, COLOR_MUTED, false);
+        box.addView(trashSummaryText, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 6));
+
+        trashScroll = new ScrollView(this);
+        trashScroll.setFillViewport(false);
+        trashScroll.setVerticalScrollBarEnabled(true);
+        trashListBox = new LinearLayout(this);
+        trashListBox.setOrientation(LinearLayout.VERTICAL);
+        trashScroll.addView(trashListBox, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(trashScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(90)));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        TextView clearAll = makeButton("清空回收站", COLOR_DANGER_SOFT, COLOR_DANGER, 12, true);
+        clearAll.setPadding(dp(8), dp(10), dp(8), dp(10));
+        clearAll.setOnClickListener(v -> confirmClearTrash());
+        footer.addView(clearAll, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) clearAll.getLayoutParams()).weight = 1;
+        TextView closeBottom = makeButton("关闭", COLOR_ACCENT_SOFT, ACCENT_TEXT(), 13, true);
+        closeBottom.setPadding(dp(8), dp(10), dp(8), dp(10));
+        closeBottom.setOnClickListener(v -> dialog.dismiss());
+        footer.addView(closeBottom, lpm(0, ViewGroup.LayoutParams.WRAP_CONTENT, 8, 0, 0, 0));
+        ((LinearLayout.LayoutParams) closeBottom.getLayoutParams()).weight = 1;
+        box.addView(footer, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0));
+
+        dialog.setContentView(box);
+        dialog.setOnDismissListener(d -> {
+            if (trashDialog == dialog) {
+                trashDialog = null;
+                trashScroll = null;
+                trashListBox = null;
+                trashSummaryText = null;
+            }
+        });
+        Window w = dialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        }
+        dialog.show();
+        Window shown = dialog.getWindow();
+        if (shown != null) {
+            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.92f);
+            shown.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        loadTrashDialogItems();
+    }
+
+    private void setTrashScrollHeight(int px) {
+        if (trashScroll == null) {
+            return;
+        }
+        ViewGroup.LayoutParams p = trashScroll.getLayoutParams();
+        if (p != null && p.height != px) {
+            p.height = px;
+            trashScroll.setLayoutParams(p);
+        }
+    }
+
+    private void loadTrashDialogItems() {
+        if (trashListBox == null || trashSummaryText == null) {
+            return;
+        }
+        final Dialog dialog = trashDialog;
+        trashListBox.removeAllViews();
+        trashSummaryText.setText("正在读取回收站…");
+        setTrashScrollHeight(dp(72));
+        final int maxListHeight = Math.min(dp(400), getResources().getDisplayMetrics().heightPixels * 42 / 100);
+        trashExecutor.execute(() -> {
+            final List<Fingerprint> items = TrashScanner.query(getApplicationContext());
+            mainHandler.post(() -> {
+                if (destroyed || dialog == null || trashDialog != dialog || trashListBox == null || trashSummaryText == null) {
+                    return;
+                }
+                trashItems.clear();
+                trashItems.addAll(items);
+                renderTrashItems(items, maxListHeight);
+            });
+        });
+    }
+
+    private void renderTrashItems(List<Fingerprint> items, int maxListHeight) {
+        if (trashListBox == null || trashSummaryText == null) {
+            return;
+        }
+        trashListBox.removeAllViews();
+        if (items.isEmpty()) {
+            trashSummaryText.setText("回收站是空的");
+            TextView empty = makeText("移入回收站的图片会显示在这里\n可在保留期内恢复", 12, COLOR_MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setLineSpacing(0, 1.25f);
+            trashListBox.addView(empty, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(84)));
+            setTrashScrollHeight(dp(84));
+            return;
+        }
+        trashSummaryText.setText("共 " + items.size() + " 张 · 系统约 30 天后自动清理");
+        for (Fingerprint fp : items) {
+            trashListBox.addView(buildTrashRow(fp), lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 0, 8));
+        }
+        int contentHeight = items.size() * dp(124) + dp(8);
+        setTrashScrollHeight(Math.min(maxListHeight, contentHeight));
+    }
+
+    private View buildTrashRow(final Fingerprint fp) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(Color.parseColor("#F7F9FC"), 12, 1, COLOR_LINE));
+        card.setPadding(dp(10), dp(10), dp(10), dp(10));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        ImageView thumb = new ImageView(this);
+        thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        GradientDrawable thumbBg = rounded(Color.parseColor("#E9EEF6"), 9);
+        thumb.setBackground(thumbBg);
+        thumb.setClipToOutline(true);
+        loadThumbnail(fp, thumb);
+        top.addView(thumb, lp(dp(56), dp(56)));
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        TextView name = makeText(fp.name, 12, COLOR_TEXT, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        info.addView(name);
+        TextView album = makeText("图集：" + albumOf(fp), 10, COLOR_MUTED, false);
+        album.setSingleLine(true);
+        album.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        info.addView(album, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 3, 0, 0));
+        TextView folder = makeText("文件夹：" + folderOf(fp), 10, COLOR_MUTED, false);
+        folder.setSingleLine(true);
+        folder.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        info.addView(folder, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 2, 0, 0));
+        String meta = formatSize(fp.sizeBytes);
+        TextView metaView = makeText(meta.isEmpty() ? "系统回收站" : meta + " · 系统回收站", 10, COLOR_MUTED, false);
+        info.addView(metaView, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 2, 0, 0));
+        top.addView(info, lpm(0, ViewGroup.LayoutParams.WRAP_CONTENT, 10, 0, 0, 0));
+        ((LinearLayout.LayoutParams) info.getLayoutParams()).weight = 1;
+        card.addView(top, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.CENTER_VERTICAL);
+        TextView restore = makeButton("恢复", COLOR_GREEN_SOFT, COLOR_GREEN, 12, true);
+        restore.setPadding(dp(8), dp(8), dp(8), dp(8));
+        restore.setOnClickListener(v -> launchRestoreRequest(Collections.singletonList(fp.uri)));
+        buttons.addView(restore, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) restore.getLayoutParams()).weight = 1;
+        TextView delete = makeButton("彻底删除", COLOR_DANGER_SOFT, COLOR_DANGER, 12, true);
+        delete.setPadding(dp(8), dp(8), dp(8), dp(8));
+        delete.setOnClickListener(v -> launchDeleteTrashRequest(Collections.singletonList(fp.uri)));
+        buttons.addView(delete, lpm(0, ViewGroup.LayoutParams.WRAP_CONTENT, 8, 0, 0, 0));
+        ((LinearLayout.LayoutParams) delete.getLayoutParams()).weight = 1;
+        card.addView(buttons, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0));
+        return card;
+    }
+
+    private void launchRestoreRequest(final List<Uri> uris) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || uris.isEmpty()) {
+            return;
+        }
+        pendingRestoreUris = new ArrayList<>(uris);
+        try {
+            PendingIntent pi = MediaStore.createTrashRequest(getContentResolver(), uris, false);
+            startIntentSenderForResult(pi.getIntentSender(), REQ_RESTORE, null, 0, 0, 0);
+        } catch (IntentSender.SendIntentException | IllegalArgumentException | SecurityException e) {
+            pendingRestoreUris.clear();
+            showToast("无法打开恢复确认框：" + e.getClass().getSimpleName());
+        }
+    }
+
+    private void launchDeleteTrashRequest(final List<Uri> uris) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || uris.isEmpty()) {
+            return;
+        }
+        pendingDeleteUris = new ArrayList<>(uris);
+        try {
+            PendingIntent pi = MediaStore.createDeleteRequest(getContentResolver(), uris);
+            startIntentSenderForResult(pi.getIntentSender(), REQ_DELETE_TRASH, null, 0, 0, 0);
+        } catch (IntentSender.SendIntentException | IllegalArgumentException | SecurityException e) {
+            pendingDeleteUris.clear();
+            showToast("无法打开删除确认框：" + e.getClass().getSimpleName());
+        }
+    }
+
+    private void confirmClearTrash() {
+        if (trashItems.isEmpty()) {
+            showToast("回收站是空的");
+            return;
+        }
+        final List<Uri> uris = new ArrayList<>();
+        for (Fingerprint fp : trashItems) {
+            uris.add(fp.uri);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("清空回收站")
+                .setMessage("确定彻底删除回收站里的 " + uris.size() + " 张图片吗？此操作无法恢复。")
+                .setPositiveButton("彻底删除", (dialog, which) -> launchDeleteTrashRequest(uris))
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     // ============================== 缩略图 / 预览 ==============================
@@ -1038,7 +1405,8 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void showPreviewDialog(final Fingerprint fp, final float similarity, final boolean isBest) {
+    private void showPreviewDialog(final Fingerprint fp, final float similarity, final boolean isBest,
+                                   final int groupIndex, final int groupSize) {
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout box = new LinearLayout(this);
@@ -1056,7 +1424,8 @@ public class MainActivity extends Activity {
         loading.setIndeterminate(true);
         FrameLayout.LayoutParams loadingLp = new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER);
         imageWrap.addView(loading, loadingLp);
-        box.addView(imageWrap, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(310)));
+        int imageHeight = Math.min(dp(410), getResources().getDisplayMetrics().heightPixels * 48 / 100);
+        box.addView(imageWrap, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, imageHeight));
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
@@ -1068,12 +1437,24 @@ public class MainActivity extends Activity {
         String simText = isBest ? "建议保留 · 最清晰" : "与最清晰图相似度 " + String.format(Locale.US, "%.1f%%", similarity * 100f);
         TextView sim = makeText(simText, 12, isBest ? COLOR_GREEN : COLOR_ACCENT, true);
         info.addView(sim, lpm(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
+
+        String groupText = "所属分组：第 #" + groupIndex + " 组 · 共 " + groupSize + " 张相似图";
+        TextView groupView = makeText(groupText, 12, COLOR_TEXT, true);
+        info.addView(groupView, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 7, 0, 0));
+
         String meta = fp.width + "×" + fp.height + " · " + formatBytes(fp.sizeBytes)
-                + " · 清晰度 " + Math.round(fp.sharpness)
-                + (fp.bucket == null || fp.bucket.isEmpty() ? "" : " · " + fp.bucket);
+                + " · 清晰度 " + Math.round(fp.sharpness);
         TextView metaView = makeText(meta, 12, COLOR_MUTED, false);
-        metaView.setLineSpacing(dpf(2), 1.12f);
-        info.addView(metaView, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
+        info.addView(metaView, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 5, 0, 0));
+
+        TextView albumView = makeText("图集（相册）：" + albumOf(fp), 12, COLOR_TEXT, false);
+        albumView.setSingleLine(true);
+        albumView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        info.addView(albumView, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 5, 0, 0));
+
+        TextView folderView = makeText("文件夹：" + folderOf(fp), 12, COLOR_MUTED, false);
+        folderView.setLineSpacing(dpf(1), 1.12f);
+        info.addView(folderView, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
 
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1212,14 +1593,15 @@ public class MainActivity extends Activity {
         LinearLayout strip = new LinearLayout(this);
         strip.setOrientation(LinearLayout.HORIZONTAL);
         for (Grouping.GroupItem item : group.items) {
-            strip.addView(buildItemCard(item), lpm(dp(146), ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 10, 0));
+            strip.addView(buildItemCard(item, group.index, group.items.size()),
+                    lpm(dp(156), ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 10, 0));
         }
         scroll.addView(strip);
         card.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return card;
     }
 
-    private View buildItemCard(final Grouping.GroupItem item) {
+    private View buildItemCard(final Grouping.GroupItem item, final int groupIndex, final int groupSize) {
         final Fingerprint fp = item.fp;
         final boolean selected = selectedIds.contains(fp.id);
 
@@ -1229,24 +1611,10 @@ public class MainActivity extends Activity {
                 selected ? 2 : 1, selected ? COLOR_DANGER : COLOR_LINE));
         card.setClipToOutline(true);
         card.setClickable(true);
-        card.setLongClickable(true);
         card.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (selectedIds.contains(fp.id)) {
-                    selectedIds.remove(fp.id);
-                } else {
-                    selectedIds.add(fp.id);
-                }
-                adapter.notifyDataSetChanged();
-                updateBottomBar();
-            }
-        });
-        card.setOnLongClickListener(new View.OnLongClickListener() {
-            @Override
-            public boolean onLongClick(View v) {
-                showPreviewDialog(fp, item.similarity, item.best);
-                return true;
+                showPreviewDialog(fp, item.similarity, item.best, groupIndex, groupSize);
             }
         });
 
@@ -1281,6 +1649,20 @@ public class MainActivity extends Activity {
         checkBox.setPadding(0, 0, 0, 0);
         checkBox.setScaleX(0.9f);
         checkBox.setScaleY(0.9f);
+        checkWrap.setClickable(true);
+        checkWrap.setFocusable(true);
+        checkWrap.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (selectedIds.contains(fp.id)) {
+                    selectedIds.remove(fp.id);
+                } else {
+                    selectedIds.add(fp.id);
+                }
+                adapter.notifyDataSetChanged();
+                updateBottomBar();
+            }
+        });
         checkWrap.addView(checkBox);
         FrameLayout.LayoutParams checkLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
@@ -1307,10 +1689,18 @@ public class MainActivity extends Activity {
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         body.addView(name);
+        TextView sourceLine = makeText("分组 #" + groupIndex + " · 图集：" + albumOf(fp), 10, COLOR_MUTED, false);
+        sourceLine.setSingleLine(true);
+        sourceLine.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        body.addView(sourceLine, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 3, 0, 0));
+        TextView pathLine = makeText("文件夹：" + folderOf(fp), 10, COLOR_MUTED, false);
+        pathLine.setSingleLine(true);
+        pathLine.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        body.addView(pathLine, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 2, 0, 0));
         TextView meta = makeText(fp.width + "×" + fp.height + " · " + formatBytes(fp.sizeBytes), 10, COLOR_MUTED, false);
         meta.setSingleLine(true);
         meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        body.addView(meta, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+        body.addView(meta, lpm(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 3, 0, 0));
         card.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return card;
     }
