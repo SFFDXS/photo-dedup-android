@@ -1,0 +1,28 @@
+# Build outputs
+dist/
+build/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.jar
+
+# Local config / signing secrets
+local.properties
+*.keystore
+*.jks
+keystore.properties
+.env
+
+# IDE / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local test screenshots / device dumps
+android_shots/
+screenshots/
+*.hprof
