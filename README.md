@@ -23,7 +23,7 @@
 
 ## 安装
 
-前往本仓库的 **[Releases](../../releases)** 页面下载最新 `图片查重-v1.0.apk`，在手机上安装即可。
+前往本仓库的 **[Releases](https://github.com/SFFDXS/photo-dedup-android/releases)** 页面下载最新 `图片查重-v1.0.apk`，在手机上安装即可。
 
 > 安装包使用 Android 调试签名；如需长期分发，建议替换为你自己的正式签名。
 
